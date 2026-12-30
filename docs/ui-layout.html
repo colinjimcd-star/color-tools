@@ -1,0 +1,386 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <title>Color Tools 布局线框</title>
+  <!--
+    改布局：只动 :root 变量，或微调 grid / padding。
+    改完保存，把截图或「改了哪些变量」发给我，再对到 egui。
+  -->
+  <style>
+    :root {
+      --win-w: 1080px;
+      --win-h: 680px;
+      --sidebar-w: 168px;
+      --title-h: 36px;
+      --swatch-min: 88px;
+      --gap: 10px;
+      --radius: 4px;
+      --bg: #1b1b1f;
+      --panel: #242428;
+      --sidebar: #202024;
+      --stroke: #3a3a40;
+      --text: #ececec;
+      --muted: #9a9aa3;
+      --accent: #5b8def;
+      --hover: #2e2e34;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 12px;
+      padding: 24px 16px;
+      font: 13px/1.4 "Segoe UI", "PingFang SC", sans-serif;
+      background: #111;
+      color: var(--text);
+    }
+    .hint {
+      width: min(var(--win-w), 100%);
+      color: #aaa;
+      font-size: 12px;
+    }
+    .hint code { color: #ddd; }
+    .win {
+      width: min(var(--win-w), 100%);
+      height: var(--win-h);
+      display: flex;
+      flex-direction: column;
+      background: var(--bg);
+      border: 1px solid var(--stroke);
+      overflow: hidden;
+    }
+    .titlebar {
+      height: var(--title-h);
+      display: flex;
+      align-items: center;
+      padding: 0 12px;
+      border-bottom: 1px solid var(--stroke);
+      background: var(--panel);
+      font-weight: 600;
+      flex-shrink: 0;
+    }
+    .body { display: flex; flex: 1; min-height: 0; }
+    nav {
+      width: var(--sidebar-w);
+      background: var(--sidebar);
+      border-right: 1px solid var(--stroke);
+      padding: 8px;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      flex-shrink: 0;
+    }
+    nav button {
+      text-align: left;
+      border: 0;
+      background: transparent;
+      color: var(--text);
+      padding: 8px 10px;
+      border-radius: var(--radius);
+      cursor: pointer;
+    }
+    nav button.active { background: var(--accent); color: #fff; }
+    nav button:not(.active):hover { background: var(--hover); }
+    main { flex: 1; min-width: 0; padding: 12px; overflow: auto; }
+    .toolbar {
+      display: flex;
+      gap: 6px;
+      flex-wrap: wrap;
+      margin-bottom: 12px;
+    }
+    .chip, .sys {
+      border: 1px solid var(--stroke);
+      background: var(--panel);
+      color: var(--text);
+      padding: 5px 10px;
+      border-radius: var(--radius);
+      cursor: pointer;
+    }
+    .sys.active { border-color: var(--accent); color: var(--accent); }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(var(--swatch-min), 1fr));
+      gap: var(--gap);
+    }
+    .swatch { cursor: pointer; }
+    .swatch .block {
+      height: 56px;
+      border: 1px solid var(--stroke);
+      border-radius: var(--radius) var(--radius) 0 0;
+    }
+    .swatch .code {
+      background: var(--panel);
+      border: 1px solid var(--stroke);
+      border-top: 0;
+      border-radius: 0 0 var(--radius) var(--radius);
+      padding: 4px 6px;
+      font-size: 11px;
+      color: var(--muted);
+    }
+    .field { display: flex; gap: 8px; align-items: center; margin-bottom: 14px; }
+    label { color: var(--muted); }
+    input[type="text"] {
+      width: 140px;
+      background: var(--panel);
+      border: 1px solid var(--stroke);
+      color: var(--text);
+      padding: 6px 8px;
+      border-radius: var(--radius);
+    }
+    h2 { font-size: 13px; font-weight: 600; margin: 0 0 8px; }
+    .row { display: flex; gap: var(--gap); flex-wrap: wrap; margin-bottom: 16px; }
+    .result {
+      width: 92px;
+      cursor: pointer;
+    }
+    .result .block { height: 48px; border: 1px solid var(--stroke); border-radius: var(--radius) var(--radius) 0 0; }
+    .result .code {
+      font-size: 11px;
+      color: var(--muted);
+      background: var(--panel);
+      border: 1px solid var(--stroke);
+      border-top: 0;
+      padding: 4px;
+      border-radius: 0 0 var(--radius) var(--radius);
+    }
+    .scale { display: flex; height: 48px; border: 1px solid var(--stroke); }
+    .scale span { flex: 1; }
+    dialog {
+      border: 1px solid var(--stroke);
+      background: var(--panel);
+      color: var(--text);
+      border-radius: var(--radius);
+      padding: 0;
+      width: 320px;
+    }
+    dialog::backdrop { background: rgba(0,0,0,.45); }
+    .dlg-h { padding: 10px 12px; border-bottom: 1px solid var(--stroke); font-weight: 600; }
+    .dlg-b { padding: 12px; }
+    .preview { height: 72px; border: 1px solid var(--stroke); margin-bottom: 10px; }
+    .kv { display: grid; grid-template-columns: 56px 1fr; gap: 6px; color: var(--muted); }
+    .kv b { color: var(--text); font-weight: 500; }
+    .dlg-f { display: flex; justify-content: flex-end; gap: 8px; padding: 10px 12px; border-top: 1px solid var(--stroke); }
+    .dlg-f button {
+      background: var(--accent);
+      color: #fff;
+      border: 0;
+      padding: 6px 12px;
+      border-radius: var(--radius);
+      cursor: pointer;
+    }
+    .hidden { display: none; }
+  </style>
+</head>
+<body>
+  <p class="hint">布局画布 · 改 <code>:root</code> 变量即可。点击色块看详情弹窗，左侧切换两个功能页。</p>
+  <div class="win" id="app">
+    <div class="titlebar">Color Tools</div>
+    <div class="body">
+      <nav>
+        <button class="active" data-page="series" type="button">色系</button>
+        <button data-page="harmony" type="button">配色方案</button>
+      </nav>
+      <main>
+        <section id="page-series">
+          <div class="toolbar" id="systems"></div>
+          <div class="grid" id="grid"></div>
+        </section>
+        <section id="page-harmony" class="hidden">
+          <div class="field">
+            <label for="hex">HEX</label>
+            <input id="hex" type="text" value="#3B82F6" maxlength="7" />
+          </div>
+          <h2>互补色</h2>
+          <div class="row" id="comp"></div>
+          <h2>类似色</h2>
+          <div class="row" id="ana"></div>
+          <h2>三元色</h2>
+          <div class="row" id="tri"></div>
+          <h2>色阶</h2>
+          <div class="scale" id="scale"></div>
+        </section>
+      </main>
+    </div>
+  </div>
+  <dialog id="dlg">
+    <div class="dlg-h" id="dlg-title">色号</div>
+    <div class="dlg-b">
+      <div class="preview" id="dlg-preview"></div>
+      <div class="kv">
+        <span>色号</span><b id="d-code"></b>
+        <span>HEX</span><b id="d-hex"></b>
+        <span>RGB</span><b id="d-rgb"></b>
+        <span>HSL</span><b id="d-hsl"></b>
+      </div>
+    </div>
+    <div class="dlg-f">
+      <button type="button" id="dlg-copy">复制 HEX</button>
+      <button type="button" id="dlg-close">关闭</button>
+    </div>
+  </dialog>
+  <script>
+    const DATA = {
+      PANTONE: [
+        ["19-4052", "#0F4C81"], ["18-3838", "#5F4B8B"], ["17-1563", "#E03C31"],
+        ["13-0858", "#F5D130"], ["15-5519", "#00A170"], ["16-1546", "#E94B3C"],
+        ["19-1664", "#9B1B30"], ["14-4318", "#7BA4DB"], ["18-1662", "#C6363F"],
+        ["12-0752", "#F3E0BE"], ["19-3955", "#2C2D7C"], ["16-4120", "#5DADEC"]
+      ],
+      RAL: [
+        ["RAL 3000", "#AF2B1E"], ["RAL 5015", "#2271B3"], ["RAL 6018", "#57A639"],
+        ["RAL 1023", "#FAD201"], ["RAL 9010", "#F6F6F6"], ["RAL 7016", "#383E42"],
+        ["RAL 2004", "#E75B12"], ["RAL 4008", "#924E87"], ["RAL 5012", "#3B83BD"],
+        ["RAL 6024", "#308446"], ["RAL 8004", "#8E402A"], ["RAL 9005", "#0A0A0A"]
+      ],
+      MUNSELL: [
+        ["5R 4/14", "#C41E3A"], ["5Y 8/12", "#F0C808"], ["5G 5/8", "#3B7A57"],
+        ["5B 4/8", "#2E5A88"], ["5P 4/10", "#6B3FA0"], ["10YR 6/10", "#C68642"],
+        ["5RP 5/12", "#C71585"], ["10GY 6/8", "#6B8E23"], ["2.5PB 3/8", "#1E3A5F"],
+        ["7.5R 5/12", "#D4564E"], ["5BG 6/6", "#5F9EA0"], ["10P 4/8", "#5D3A6E"]
+      ],
+      NCS: [
+        ["S 1080-Y90R", "#E03C31"], ["S 2060-R80B", "#5B4B8A"], ["S 0570-G10Y", "#7CB342"],
+        ["S 1565-B", "#1E88C7"], ["S 0580-Y", "#F5C400"], ["S 8500-N", "#1A1A1A"],
+        ["S 0500-N", "#F2F2F2"], ["S 2070-Y70R", "#D35400"], ["S 3060-R20B", "#AD1457"],
+        ["S 1555-B80G", "#00897B"], ["S 4040-R90B", "#3949AB"], ["S 6020-Y50R", "#6D4C41"]
+      ]
+    };
+
+    function hexToRgb(hex) {
+      const n = parseInt(hex.slice(1), 16);
+      return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+    }
+    function rgbToHsl(r, g, b) {
+      r /= 255; g /= 255; b /= 255;
+      const max = Math.max(r, g, b), min = Math.min(r, g, b);
+      let h = 0, s = 0, l = (max + min) / 2;
+      if (max !== min) {
+        const d = max - min;
+        s = l > 0.5 ? d / (2 - max - min) : d / (max + min);
+        if (max === r) h = (g - b) / d + (g < b ? 6 : 0);
+        else if (max === g) h = (b - r) / d + 2;
+        else h = (r - g) / d + 4;
+        h /= 6;
+      }
+      return [Math.round(h * 360), Math.round(s * 100), Math.round(l * 100)];
+    }
+    function hslToHex(h, s, l) {
+      s /= 100; l /= 100;
+      const a = s * Math.min(l, 1 - l);
+      const f = (n) => {
+        const k = (n + h / 30) % 12;
+        const c = l - a * Math.max(Math.min(k - 3, 9 - k, 1), -1);
+        return Math.round(255 * c).toString(16).padStart(2, "0");
+      };
+      return ("#" + f(0) + f(8) + f(4)).toUpperCase();
+    }
+    function openDlg(code, hex) {
+      const [r, g, b] = hexToRgb(hex);
+      const [h, s, l] = rgbToHsl(r, g, b);
+      document.getElementById("dlg-title").textContent = code;
+      document.getElementById("dlg-preview").style.background = hex;
+      document.getElementById("d-code").textContent = code;
+      document.getElementById("d-hex").textContent = hex;
+      document.getElementById("d-rgb").textContent = r + ", " + g + ", " + b;
+      document.getElementById("d-hsl").textContent = h + "°, " + s + "%, " + l + "%";
+      document.getElementById("dlg").dataset.hex = hex;
+      document.getElementById("dlg").showModal();
+    }
+    function resultEl(label, hex) {
+      const el = document.createElement("div");
+      el.className = "result";
+      el.innerHTML = '<div class="block"></div><div class="code"></div>';
+      el.querySelector(".block").style.background = hex;
+      el.querySelector(".code").textContent = label + "\n" + hex;
+      el.onclick = () => openDlg(label, hex);
+      return el;
+    }
+
+    let currentSys = "PANTONE";
+    const systems = document.getElementById("systems");
+    Object.keys(DATA).forEach((name) => {
+      const b = document.createElement("button");
+      b.className = "sys" + (name === currentSys ? " active" : "");
+      b.textContent = name;
+      b.type = "button";
+      b.onclick = () => {
+        currentSys = name;
+        [...systems.children].forEach((x) => x.classList.toggle("active", x.textContent === name));
+        renderGrid();
+      };
+      systems.appendChild(b);
+    });
+    function renderGrid() {
+      const grid = document.getElementById("grid");
+      grid.innerHTML = "";
+      DATA[currentSys].forEach(([code, hex]) => {
+        const el = document.createElement("div");
+        el.className = "swatch";
+        el.innerHTML = '<div class="block"></div><div class="code"></div>';
+        el.querySelector(".block").style.background = hex;
+        el.querySelector(".code").textContent = code;
+        el.onclick = () => openDlg(code, hex);
+        grid.appendChild(el);
+      });
+    }
+    renderGrid();
+
+    function renderHarmony() {
+      const raw = document.getElementById("hex").value.trim();
+      const hex = /^#?[0-9a-fA-F]{6}$/.test(raw)
+        ? (raw.startsWith("#") ? raw.toUpperCase() : "#" + raw.toUpperCase())
+        : "#3B82F6";
+      const [r, g, b] = hexToRgb(hex);
+      const [h, s, l] = rgbToHsl(r, g, b);
+      const fill = (id, items) => {
+        const box = document.getElementById(id);
+        box.innerHTML = "";
+        items.forEach((it) => box.appendChild(resultEl(it[0], it[1])));
+      };
+      fill("comp", [["原色", hex], ["互补", hslToHex((h + 180) % 360, s, l)]]);
+      fill("ana", [
+        ["-30°", hslToHex((h + 330) % 360, s, l)],
+        ["原色", hex],
+        ["+30°", hslToHex((h + 30) % 360, s, l)]
+      ]);
+      fill("tri", [
+        ["原色", hex],
+        ["+120°", hslToHex((h + 120) % 360, s, l)],
+        ["-120°", hslToHex((h + 240) % 360, s, l)]
+      ]);
+      const scale = document.getElementById("scale");
+      scale.innerHTML = "";
+      for (let i = 0; i < 9; i++) {
+        const li = 92 - i * 10;
+        const sp = document.createElement("span");
+        const hx = hslToHex(h, s, li);
+        sp.style.background = hx;
+        sp.title = hx;
+        sp.onclick = () => openDlg("L" + li, hx);
+        scale.appendChild(sp);
+      }
+    }
+    document.getElementById("hex").addEventListener("input", renderHarmony);
+    renderHarmony();
+
+    document.querySelectorAll("nav button").forEach((btn) => {
+      btn.onclick = () => {
+        document.querySelectorAll("nav button").forEach((b) => b.classList.remove("active"));
+        btn.classList.add("active");
+        const page = btn.dataset.page;
+        document.getElementById("page-series").classList.toggle("hidden", page !== "series");
+        document.getElementById("page-harmony").classList.toggle("hidden", page !== "harmony");
+      };
+    });
+    document.getElementById("dlg-close").onclick = () => document.getElementById("dlg").close();
+    document.getElementById("dlg-copy").onclick = () => {
+      const hex = document.getElementById("dlg").dataset.hex;
+      navigator.clipboard.writeText(hex);
+    };
+  </script>
+</body>
+</html>
