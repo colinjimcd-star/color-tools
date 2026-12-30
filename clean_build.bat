@@ -6,15 +6,15 @@ if /I "%~1"=="debug" goto :clean_debug
 if /I "%~1"=="all" goto :clean_all
 
 echo ============================================
-echo   Color Tools (color-tools) ç¼–è¯‘ç¼“å­˜æ¸…ç†è„šæœ¬
+echo   Color Tools (color-tools) ±àÒë»º´æÇåÀí½Å±¾
 echo ============================================
 echo.
-echo   [1] åªæ¸…ç† target\debugï¼ˆæ¨èï¼Œä¿ç•™ target\release\color-tools.exeï¼‰
-echo   [2] æ¸…ç†å…¨éƒ¨ target ç›®å½•ï¼ˆé‡Šæ”¾å…¨éƒ¨ç¼–è¯‘ç¼“å­˜ï¼‰
-echo   [3] å¤åˆ¶ color-tools.exe åˆ°æ ¹ç›®å½•åå†æ¸…ç†å…¨éƒ¨ target ç›®å½•
-echo   [0] å–æ¶ˆé€€å‡º
+echo   [1] Ö»ÇåÀí target\debug£¨ÍÆ¼ö£¬±£Áô target\release\color-tools.exe£©
+echo   [2] ÇåÀíÈ«²¿ target Ä¿Â¼£¨ÊÍ·ÅÈ«²¿±àÒë»º´æ£©
+echo   [3] ¸´ÖÆ color-tools.exe µ½¸ùÄ¿Â¼ºóÔÙÇåÀíÈ«²¿ target Ä¿Â¼
+echo   [0] È¡ÏûÍË³ö
 echo.
-set /p "choice=è¯·è¾“å…¥é€‰é¡¹ [1/2/3/0] (é»˜è®¤ 1): "
+set /p "choice=ÇëÊäÈëÑ¡Ïî [1/2/3/0] (Ä¬ÈÏ 1): "
 
 if "%choice%"=="" set "choice=1"
 if "%choice%"=="1" goto :clean_debug
@@ -22,40 +22,40 @@ if "%choice%"=="2" goto :clean_all
 if "%choice%"=="3" goto :backup_and_clean_all
 if "%choice%"=="0" goto :end
 
-echo æ— æ•ˆé€‰é¡¹ï¼Œå·²å–æ¶ˆã€‚
+echo ÎŞĞ§Ñ¡Ïî£¬ÒÑÈ¡Ïû¡£
 goto :end
 
 :clean_debug
 if not exist "target\debug" goto :no_debug
-echo æ­£åœ¨åˆ é™¤ target\debug ...
+echo ÕıÔÚÉ¾³ı target\debug ...
 rmdir /s /q "target\debug"
-echo å·²æ¸…ç† target\debugã€‚
+echo ÒÑÇåÀí target\debug¡£
 goto :done
 :no_debug
-echo target\debug ä¸å­˜åœ¨ï¼Œæ— éœ€æ¸…ç†ã€‚
+echo target\debug ²»´æÔÚ£¬ÎŞĞèÇåÀí¡£
 goto :done
 
 :backup_and_clean_all
 if not exist "target\release\color-tools.exe" goto :no_exe
 copy /y "target\release\color-tools.exe" "color-tools.exe" >nul
-echo å·²å°† target\release\color-tools.exe å¤åˆ¶åˆ°å½“å‰ç›®å½•ã€‚
+echo ÒÑ½« target\release\color-tools.exe ¸´ÖÆµ½µ±Ç°Ä¿Â¼¡£
 goto :clean_all
 :no_exe
-echo æœªæ‰¾åˆ° target\release\color-tools.exeï¼Œè·³è¿‡å¤‡ä»½ã€‚
+echo Î´ÕÒµ½ target\release\color-tools.exe£¬Ìø¹ı±¸·İ¡£
 
 :clean_all
 if not exist "target" goto :no_target
-echo æ­£åœ¨åˆ é™¤æ•´ä¸ª target ç›®å½•...
+echo ÕıÔÚÉ¾³ıÕû¸ö target Ä¿Â¼...
 rmdir /s /q "target"
-echo å·²æ¸…ç†å…¨éƒ¨ target ç¼–è¯‘ç¼“å­˜ã€‚
+echo ÒÑÇåÀíÈ«²¿ target ±àÒë»º´æ¡£
 goto :done
 :no_target
-echo target ç›®å½•ä¸å­˜åœ¨ï¼Œæ— éœ€æ¸…ç†ã€‚
+echo target Ä¿Â¼²»´æÔÚ£¬ÎŞĞèÇåÀí¡£
 goto :done
 
 :done
 echo.
-echo æ¸…ç†å®Œæˆï¼
+echo ÇåÀíÍê³É£¡
 if "%~1"=="" pause
 
 :end

@@ -55,6 +55,8 @@ cargo build --release
 clean_build.bat
 clean_build.bat debug
 clean_build.bat all
+power shell 或 vscod的终端中
+.\clean_build.bat all
 ```
 
 - 双击或无参数运行：交互菜单（默认只清 `target\debug`）
