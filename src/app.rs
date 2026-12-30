@@ -8,7 +8,8 @@ use crate::image_palette;
 use crate::picker::{PickEvent, ScreenPicker};
 use crate::theme::{self, Spacing, ThemeTokens};
 use eframe::egui::{
-    self, Align2, Color32, CornerRadius, Frame, Margin, RichText, Sense, Stroke, StrokeKind, Vec2,
+    self, Align2, Color32, CornerRadius, Frame, Id, Margin, PointerButton, RichText, Sense, Stroke,
+    StrokeKind, Vec2, ViewportCommand,
 };
 use std::time::Duration;
 
@@ -59,7 +60,7 @@ impl Page {
             Self::Match => "用 HEX、取色或官方色号，按 CIEDE2000 找最近色。",
             Self::Image => "打开图片提取主色，可对到官方色号或送去配色。",
             Self::Contrast => "检测前景与背景的 WCAG 对比度。",
-            Self::Favorites => "收藏的色号保存在本机，方便下次使用。",
+            Self::Favorites => "收藏的色号按分组保存在本机，方便下次使用。",
         }
     }
 }
@@ -88,12 +89,25 @@ pub struct ColorToolsApp {
     image_name: String,
     image_colors: Vec<ColorEntry>,
     image_error: Option<String>,
+    fav_pending: Option<Favorite>,
+    fav_pick_move: bool,
+    fav_new_group: String,
+    fav_create_open: bool,
+    fav_delete_open: bool,
+    fav_delete_target: Option<String>,
+    fav_filter: Option<String>,
+    fav_groups: Vec<String>,
+    detail_from_fav: bool,
+    hex_jump_open: bool,
+    hex_jump_input: String,
+    hex_jump_focus: bool,
 }
 
 impl ColorToolsApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         theme::install_fonts(&cc.egui_ctx);
         theme::apply_theme(&cc.egui_ctx, true);
+        let (favorites, fav_groups) = favorites::load();
         Self {
             library: Library::load(),
             page: Page::Harmony,
@@ -106,7 +120,7 @@ impl ColorToolsApp {
             bg_hex: "#FFFFFF".to_owned(),
             copy_until: None,
             dark_mode: true,
-            favorites: favorites::load(),
+            favorites,
             picker: ScreenPicker::default(),
             pick_target: HexField::Working,
             hsl: rgb_to_hsl([0x3B, 0x82, 0xF6]),
@@ -118,6 +132,18 @@ impl ColorToolsApp {
             image_name: String::new(),
             image_colors: Vec::new(),
             image_error: None,
+            fav_pending: None,
+            fav_pick_move: false,
+            fav_new_group: String::new(),
+            fav_create_open: false,
+            fav_delete_open: false,
+            fav_delete_target: None,
+            fav_filter: None,
+            fav_groups,
+            detail_from_fav: false,
+            hex_jump_open: false,
+            hex_jump_input: String::new(),
+            hex_jump_focus: false,
         }
     }
 
@@ -127,6 +153,7 @@ impl ColorToolsApp {
         }
         self.poll_picker(ctx);
         self.schedule_copy_toast(ctx);
+        self.handle_hex_jump_shortcut(ctx);
 
         let t = ThemeTokens::of(&ctx.style().visuals);
         let body_font = ctx.style().text_styles[&egui::TextStyle::Body].clone();
@@ -142,6 +169,7 @@ impl ColorToolsApp {
                     .inner_margin(Margin::symmetric(12, 16)),
             )
             .show(ctx, |ui| {
+                let brand_top = ui.cursor().min;
                 ui.label(
                     RichText::new("Color Tools")
                         .text_style(theme::text_style_subheading())
@@ -153,6 +181,14 @@ impl ColorToolsApp {
                         .text_style(theme::text_style_caption())
                         .color(t.text_muted),
                 );
+                let brand_rect = egui::Rect::from_min_max(
+                    brand_top,
+                    egui::pos2(ui.max_rect().right(), ui.cursor().min.y),
+                );
+                let brand = ui.interact(brand_rect, Id::new("sidebar_drag"), Sense::click_and_drag());
+                if brand.drag_started_by(PointerButton::Primary) {
+                    ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+                }
                 ui.add_space(Spacing::MD);
                 theme::section_header(ui, "导航");
 
@@ -184,8 +220,7 @@ impl ColorToolsApp {
 
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
                     ui.horizontal(|ui| {
-                        let label = if self.dark_mode { "切换浅色" } else { "切换深色" };
-                        if theme::secondary_button(ui, true, label, 96.0).clicked() {
+                        if theme_toggle_btn(ui, self.dark_mode) {
                             self.dark_mode = !self.dark_mode;
                             theme::apply_theme(ctx, self.dark_mode);
                         }
@@ -228,6 +263,16 @@ impl ColorToolsApp {
                             );
                         }
                     }
+                    let drag_w = (ui.available_width() - WIN_BTN_W * 3.0).max(8.0);
+                    let (_, drag) =
+                        ui.allocate_exact_size(Vec2::new(drag_w, WIN_BTN_H), Sense::click_and_drag());
+                    if drag.drag_started_by(PointerButton::Primary) {
+                        ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+                    }
+                    if drag.double_clicked() {
+                        let maxed = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+                        ctx.send_viewport_cmd(ViewportCommand::Maximized(!maxed));
+                    }
                 });
                 ui.add(
                     egui::Label::new(
@@ -248,7 +293,14 @@ impl ColorToolsApp {
                 }
             });
 
-        self.ui_detail(ctx);
+        if self.fav_pending.is_none() && !self.hex_jump_open {
+            self.ui_detail(ctx);
+        }
+        self.ui_fav_group_pick(ctx);
+        self.ui_fav_group_create(ctx);
+        self.ui_fav_group_delete(ctx);
+        self.ui_hex_jump(ctx);
+        window_chrome(ctx, t);
     }
 
     fn poll_picker(&mut self, ctx: &egui::Context) {
@@ -290,6 +342,125 @@ impl ColorToolsApp {
     fn open_detail(&mut self, entry: ColorEntry, system: &str) {
         self.detail_system = system.to_owned();
         self.detail = Some(entry);
+        self.detail_from_fav = false;
+    }
+
+    fn handle_hex_jump_shortcut(&mut self, ctx: &egui::Context) {
+        let pressed = ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F));
+        if !pressed {
+            return;
+        }
+        self.page = Page::Harmony;
+        self.detail = None;
+        self.fav_pending = None;
+        self.fav_create_open = false;
+        self.fav_delete_open = false;
+        self.hex_jump_open = true;
+        self.hex_jump_input = self.hex_input.clone();
+        self.hex_jump_focus = true;
+        ctx.request_repaint();
+    }
+
+    fn apply_working_hex(&mut self, hex: &str) -> bool {
+        let Some(rgb) = parse_hex(hex) else {
+            return false;
+        };
+        self.hex_input = rgb_to_hex(rgb);
+        self.hsl = rgb_to_hsl(rgb);
+        self.hsl_src_hex = Some(self.hex_input.clone());
+        self.match_from = None;
+        true
+    }
+
+    fn ui_hex_jump(&mut self, ctx: &egui::Context) {
+        if !self.hex_jump_open {
+            return;
+        }
+        let t = ThemeTokens::of(&ctx.style().visuals);
+        let hex_ok = parse_hex(&self.hex_jump_input).is_some();
+        let mut cancel = false;
+        let mut confirm = false;
+        let modal = egui::Modal::new(egui::Id::new("hex_jump"))
+            .backdrop_color(Color32::from_black_alpha(160))
+            .frame(
+                Frame::NONE
+                    .fill(t.bg_elevated)
+                    .stroke(Stroke::new(1.0_f32, t.border))
+                    .inner_margin(Margin::same(16))
+                    .corner_radius(Spacing::CARD_ROUNDING),
+            )
+            .show(ctx, |ui| {
+                ui.set_width(320.0);
+                ui.label(
+                    RichText::new("输入 HEX")
+                        .text_style(theme::text_style_subheading())
+                        .strong()
+                        .color(t.text_primary),
+                );
+                ui.label(
+                    RichText::new("应用到配色方案，例如 #3B82F6 或 #3bf。")
+                        .text_style(theme::text_style_caption())
+                        .color(t.text_muted),
+                );
+                ui.add_space(Spacing::SM);
+                let show_err = !hex_ok && !self.hex_jump_input.trim().is_empty();
+                let resp = theme::labeled_text_edit(
+                    ui,
+                    &mut self.hex_jump_input,
+                    288.0,
+                    "#RRGGBB",
+                    show_err,
+                );
+                if self.hex_jump_focus {
+                    resp.request_focus();
+                    self.hex_jump_focus = false;
+                }
+                if resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    confirm = true;
+                }
+                if !hex_ok && !self.hex_jump_input.trim().is_empty() {
+                    ui.add_space(Spacing::XS);
+                    theme::inline_error(ui, "请输入 #RGB 或 #RRGGBB");
+                }
+                if hex_ok {
+                    if let Some(rgb) = parse_hex(&self.hex_jump_input) {
+                        ui.add_space(Spacing::SM);
+                        let preview =
+                            egui::Rect::from_min_size(ui.cursor().min, Vec2::new(288.0, 28.0));
+                        ui.allocate_rect(preview, Sense::hover());
+                        ui.painter()
+                            .rect_filled(preview, CornerRadius::same(4), Color32::from_rgb(rgb[0], rgb[1], rgb[2]));
+                        ui.painter().rect_stroke(
+                            preview,
+                            CornerRadius::same(4),
+                            Stroke::new(1.0_f32, t.border),
+                            StrokeKind::Outside,
+                        );
+                    }
+                }
+                ui.add_space(Spacing::MD);
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if theme::primary_action_button(ui, hex_ok, false, "应用", "应用")
+                            .clicked()
+                        {
+                            confirm = true;
+                        }
+                        if theme::secondary_button(ui, true, "取消", 72.0).clicked() {
+                            cancel = true;
+                        }
+                    });
+                });
+            });
+        if confirm {
+            if self.apply_working_hex(&self.hex_jump_input.clone()) {
+                self.hex_jump_open = false;
+                self.hex_jump_focus = false;
+            }
+        } else if cancel || modal.should_close() {
+            self.hex_jump_open = false;
+            self.hex_jump_focus = false;
+        }
     }
 
     fn hex_pick_row(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, field: HexField) -> bool {
@@ -706,7 +877,24 @@ impl ColorToolsApp {
                     },
                 );
                 kv(ui, "色系", &self.detail_system);
-                kv(ui, "HEX", &color.hex);
+                ui.horizontal(|ui| {
+                    ui.set_width(280.0);
+                    ui.label(
+                        RichText::new("HEX")
+                            .text_style(theme::text_style_caption())
+                            .color(t.text_muted),
+                    );
+                    ui.add_space(Spacing::SM);
+                    ui.label(
+                        RichText::new(&color.hex)
+                            .text_style(egui::TextStyle::Monospace)
+                            .color(t.text_primary),
+                    );
+                    ui.add_space(Spacing::XS);
+                    if copy_icon_btn(ui) {
+                        self.copied(ctx, color.hex.clone());
+                    }
+                });
                 if let Some(rgb) = color.rgb() {
                     kv(ui, "RGB", &rgb_label(rgb));
                     kv(ui, "HSL", &hsl_label(rgb));
@@ -737,10 +925,33 @@ impl ColorToolsApp {
                         if theme::primary_action_button(ui, true, false, star_label, star_label)
                             .clicked()
                         {
-                            favorites::toggle(
-                                &mut self.favorites,
-                                Favorite::from_entry(&self.detail_system, &color),
-                            );
+                            if starred {
+                                favorites::remove(
+                                    &mut self.favorites,
+                                    &self.fav_groups,
+                                    &self.detail_system,
+                                    &color.code,
+                                );
+                            } else {
+                                self.fav_pending =
+                                    Some(Favorite::from_entry(&self.detail_system, &color));
+                                self.fav_pick_move = false;
+                            }
+                        }
+                        if self.detail_from_fav && starred {
+                            if theme::secondary_button(ui, true, "移动分组", 88.0).clicked() {
+                                if let Some(fav) = self
+                                    .favorites
+                                    .iter()
+                                    .find(|f| {
+                                        f.system == self.detail_system && f.code == color.code
+                                    })
+                                    .cloned()
+                                {
+                                    self.fav_pending = Some(fav);
+                                    self.fav_pick_move = true;
+                                }
+                            }
                         }
                     });
                 });
@@ -1038,23 +1249,261 @@ impl ColorToolsApp {
             });
     }
 
-    fn ui_favorites(&mut self, ui: &mut egui::Ui) {
-        if self.favorites.is_empty() {
-            theme::card(ui, |ui| {
-                theme::empty_state(
-                    ui,
-                    "还没有收藏",
-                    "在颜色详情里点「收藏」，色号会保存在本机。",
-                    None,
+    fn named_fav_groups(&self) -> Vec<String> {
+        favorites::named_groups(&self.fav_groups, &self.favorites)
+    }
+
+    fn ui_fav_group_pick(&mut self, ctx: &egui::Context) {
+        let Some(pending) = self.fav_pending.clone() else {
+            return;
+        };
+        let t = ThemeTokens::of(&ctx.style().visuals);
+        let groups = self.named_fav_groups();
+        let is_move = self.fav_pick_move;
+        let mut cancel = false;
+        let mut confirm = false;
+        let modal = egui::Modal::new(egui::Id::new("fav_group_pick"))
+            .backdrop_color(Color32::from_black_alpha(160))
+            .frame(
+                Frame::NONE
+                    .fill(t.bg_elevated)
+                    .stroke(Stroke::new(1.0_f32, t.border))
+                    .inner_margin(Margin::same(16))
+                    .corner_radius(Spacing::CARD_ROUNDING),
+            )
+            .show(ctx, |ui| {
+                ui.set_width(320.0);
+                ui.label(
+                    RichText::new(if is_move { "移动分组" } else { "选择分组" })
+                        .text_style(theme::text_style_subheading())
+                        .strong()
+                        .color(t.text_primary),
                 );
+                ui.label(
+                    RichText::new(format!("{}  {}", pending.system, pending.code))
+                        .text_style(theme::text_style_caption())
+                        .color(t.text_muted),
+                );
+                ui.add_space(Spacing::SM);
+                ui.horizontal_wrapped(|ui| {
+                    if chip_toggle(
+                        ui,
+                        favorites::UNGROUPED,
+                        pending.group.trim().is_empty(),
+                    ) {
+                        if let Some(f) = self.fav_pending.as_mut() {
+                            f.group.clear();
+                        }
+                    }
+                    for name in &groups {
+                        if chip_toggle(ui, name, pending.group.trim() == name) {
+                            if let Some(f) = self.fav_pending.as_mut() {
+                                f.group = name.clone();
+                            }
+                        }
+                    }
+                });
+                ui.add_space(Spacing::MD);
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let ok = if is_move { "移动" } else { "加入收藏" };
+                        if theme::primary_action_button(ui, true, false, ok, ok).clicked() {
+                            confirm = true;
+                        }
+                        if theme::secondary_button(ui, true, "取消", 72.0).clicked() {
+                            cancel = true;
+                        }
+                    });
+                });
             });
+        if confirm {
+            if let Some(fav) = self.fav_pending.take() {
+                if is_move {
+                    favorites::set_group(
+                        &mut self.favorites,
+                        &self.fav_groups,
+                        &fav.system,
+                        &fav.code,
+                        &fav.group,
+                    );
+                } else {
+                    favorites::add(&mut self.favorites, &self.fav_groups, fav);
+                }
+            }
+            self.fav_pick_move = false;
+        } else if cancel || modal.should_close() {
+            self.fav_pending = None;
+            self.fav_pick_move = false;
+        }
+    }
+
+    fn ui_fav_group_create(&mut self, ctx: &egui::Context) {
+        if !self.fav_create_open {
             return;
         }
+        let t = ThemeTokens::of(&ctx.style().visuals);
+        let mut cancel = false;
+        let mut confirm = false;
+        let name_ok = {
+            let n = self.fav_new_group.trim();
+            !n.is_empty()
+                && n != favorites::UNGROUPED
+                && n != "全部"
+                && !self.named_fav_groups().iter().any(|g| g == n)
+        };
+        let modal = egui::Modal::new(egui::Id::new("fav_group_create"))
+            .backdrop_color(Color32::from_black_alpha(160))
+            .frame(
+                Frame::NONE
+                    .fill(t.bg_elevated)
+                    .stroke(Stroke::new(1.0_f32, t.border))
+                    .inner_margin(Margin::same(16))
+                    .corner_radius(Spacing::CARD_ROUNDING),
+            )
+            .show(ctx, |ui| {
+                ui.set_width(320.0);
+                ui.label(
+                    RichText::new("新建分组")
+                        .text_style(theme::text_style_subheading())
+                        .strong()
+                        .color(t.text_primary),
+                );
+                ui.add_space(Spacing::SM);
+                theme::labeled_text_edit(ui, &mut self.fav_new_group, 288.0, "分组名称", false);
+                ui.add_space(Spacing::MD);
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if theme::primary_action_button(ui, name_ok, false, "创建", "创建")
+                            .clicked()
+                        {
+                            confirm = true;
+                        }
+                        if theme::secondary_button(ui, true, "取消", 72.0).clicked() {
+                            cancel = true;
+                        }
+                    });
+                });
+            });
+        if confirm {
+            let name = self.fav_new_group.trim().to_owned();
+            if favorites::add_group(&mut self.fav_groups, &self.favorites, &name) {
+                self.fav_filter = Some(name);
+            }
+            self.fav_create_open = false;
+            self.fav_new_group.clear();
+        } else if cancel || modal.should_close() {
+            self.fav_create_open = false;
+            self.fav_new_group.clear();
+        }
+    }
+
+    fn ui_fav_group_delete(&mut self, ctx: &egui::Context) {
+        if !self.fav_delete_open {
+            return;
+        }
+        let t = ThemeTokens::of(&ctx.style().visuals);
+        let groups = self.named_fav_groups();
+        let mut cancel = false;
+        let mut confirm = false;
+        let modal = egui::Modal::new(egui::Id::new("fav_group_delete"))
+            .backdrop_color(Color32::from_black_alpha(160))
+            .frame(
+                Frame::NONE
+                    .fill(t.bg_elevated)
+                    .stroke(Stroke::new(1.0_f32, t.border))
+                    .inner_margin(Margin::same(16))
+                    .corner_radius(Spacing::CARD_ROUNDING),
+            )
+            .show(ctx, |ui| {
+                ui.set_width(320.0);
+                ui.label(
+                    RichText::new("删除分组")
+                        .text_style(theme::text_style_subheading())
+                        .strong()
+                        .color(t.text_primary),
+                );
+                ui.label(
+                    RichText::new("分组内的色号会回到「未分组」。")
+                        .text_style(theme::text_style_caption())
+                        .color(t.text_muted),
+                );
+                ui.add_space(Spacing::SM);
+                if groups.is_empty() {
+                    ui.label(
+                        RichText::new("没有可删除的分组")
+                            .text_style(theme::text_style_caption())
+                            .color(t.text_muted),
+                    );
+                } else {
+                    ui.horizontal_wrapped(|ui| {
+                        for name in &groups {
+                            let on = self.fav_delete_target.as_deref() == Some(name.as_str());
+                            if chip_toggle(ui, name, on) {
+                                self.fav_delete_target = Some(name.clone());
+                            }
+                        }
+                    });
+                }
+                ui.add_space(Spacing::MD);
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let can = self
+                            .fav_delete_target
+                            .as_ref()
+                            .is_some_and(|n| groups.iter().any(|g| g == n));
+                        if theme::primary_action_button(ui, can, false, "删除", "删除").clicked()
+                        {
+                            confirm = true;
+                        }
+                        if theme::secondary_button(ui, true, "取消", 72.0).clicked() {
+                            cancel = true;
+                        }
+                    });
+                });
+            });
+        if confirm {
+            if let Some(name) = self.fav_delete_target.take() {
+                favorites::delete_group(&mut self.favorites, &mut self.fav_groups, &name);
+                if self.fav_filter.as_deref() == Some(name.as_str()) {
+                    self.fav_filter = None;
+                }
+            }
+            self.fav_delete_open = false;
+        } else if cancel || modal.should_close() {
+            self.fav_delete_open = false;
+            self.fav_delete_target = None;
+        }
+    }
+
+    fn ui_favorites(&mut self, ui: &mut egui::Ui) {
+        self.ui_fav_group_bar(ui);
+        ui.add_space(Spacing::SM);
+        let shown: Vec<(ColorEntry, String)> = self
+            .favorites
+            .iter()
+            .filter(|f| match &self.fav_filter {
+                None => true,
+                Some(g) if g.is_empty() => f.group.trim().is_empty(),
+                Some(g) => f.group.trim() == g,
+            })
+            .map(|f| (f.to_entry(), f.system.clone()))
+            .collect();
         ui.label(
-            RichText::new(format!("{} 个收藏", self.favorites.len()))
+            RichText::new(format!("{} 个收藏", shown.len()))
                 .text_style(theme::text_style_caption())
                 .color(ThemeTokens::of(ui.visuals()).text_muted),
         );
+        if shown.is_empty() {
+            theme::card(ui, |ui| {
+                let (title, sub) = if self.favorites.is_empty() {
+                    ("还没有收藏", "在颜色详情里点「收藏」，色号会保存在本机。")
+                } else {
+                    ("这个分组是空的", "换一个分组，或先收藏几个颜色。")
+                };
+                theme::empty_state(ui, title, sub, None);
+            });
+            return;
+        }
         egui::ScrollArea::vertical()
             .id_salt("fav_scroll")
             .auto_shrink([false, false])
@@ -1063,25 +1512,92 @@ impl ColorToolsApp {
                     / (Spacing::SWATCH_W + Spacing::SM))
                     .floor() as usize;
                 let cols = cols.max(1);
-                let rows = self.favorites.len().div_ceil(cols);
+                let rows = shown.len().div_ceil(cols);
                 for row in 0..rows {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = Spacing::SM;
                         for col in 0..cols {
                             let i = row * cols + col;
-                            if i >= self.favorites.len() {
+                            if i >= shown.len() {
                                 break;
                             }
-                            let entry = self.favorites[i].to_entry();
-                            let sys = self.favorites[i].system.clone();
-                            if color_swatch(ui, &entry, self.cvd) {
-                                self.open_detail(entry, &sys);
+                            let (entry, sys) = &shown[i];
+                            if color_swatch(ui, entry, self.cvd) {
+                                self.open_detail(entry.clone(), sys);
+                                self.detail_from_fav = true;
                             }
                         }
                     });
                     ui.add_space(Spacing::SM);
                 }
             });
+    }
+
+    fn ui_fav_group_bar(&mut self, ui: &mut egui::Ui) {
+        let groups = self.named_fav_groups();
+        let mut create = false;
+        let mut delete = false;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = Spacing::SM;
+            ui.set_height(Spacing::BTN_HEIGHT);
+            let reserved = Spacing::BTN_HEIGHT * 2.0 + Spacing::SM * 2.0;
+            let scroll_w = (ui.available_width() - reserved).max(48.0);
+            ui.allocate_ui_with_layout(
+                Vec2::new(scroll_w, Spacing::BTN_HEIGHT),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    egui::ScrollArea::horizontal()
+                        .id_salt("fav_group_scroll")
+                        .auto_shrink([false, false])
+                        .scroll_bar_visibility(
+                            egui::scroll_area::ScrollBarVisibility::AlwaysHidden,
+                        )
+                        .drag_to_scroll(true)
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = Spacing::SM;
+                                if chip_toggle(ui, "全部", self.fav_filter.is_none()) {
+                                    self.fav_filter = None;
+                                }
+                                if chip_toggle(
+                                    ui,
+                                    favorites::UNGROUPED,
+                                    self.fav_filter.as_deref() == Some(""),
+                                ) {
+                                    self.fav_filter = Some(String::new());
+                                }
+                                for name in &groups {
+                                    if chip_toggle(
+                                        ui,
+                                        name,
+                                        self.fav_filter.as_deref() == Some(name.as_str()),
+                                    ) {
+                                        self.fav_filter = Some(name.clone());
+                                    }
+                                }
+                            });
+                        });
+                },
+            );
+            if icon_btn(ui, "+", true, false) {
+                create = true;
+            }
+            if icon_btn(ui, "−", !groups.is_empty(), true) {
+                delete = true;
+            }
+        });
+        if create {
+            self.fav_create_open = true;
+            self.fav_new_group.clear();
+        }
+        if delete {
+            self.fav_delete_open = true;
+            self.fav_delete_target = self
+                .fav_filter
+                .clone()
+                .filter(|g| !g.is_empty())
+                .or_else(|| groups.first().cloned());
+        }
     }
 }
 
@@ -1197,6 +1713,69 @@ fn color_swatch(ui: &mut egui::Ui, color: &ColorEntry, cvd: CvdKind) -> bool {
         }
     }
     resp.clicked()
+}
+
+fn icon_btn(ui: &mut egui::Ui, label: &str, enabled: bool, danger: bool) -> bool {
+    let t = ThemeTokens::of(ui.visuals());
+    let size = Vec2::splat(Spacing::BTN_HEIGHT);
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, resp) = ui.allocate_exact_size(size, sense);
+    let hover_t = ui.ctx().animate_bool_with_time(
+        resp.id.with("hover"),
+        enabled && resp.hovered(),
+        0.12,
+    );
+    let pressed = enabled && resp.is_pointer_button_down_on();
+    let paint = if pressed { rect.shrink(1.0) } else { rect };
+    let fill = if !enabled {
+        t.bg_secondary
+    } else {
+        theme::lerp_color(t.bg_secondary, t.hover_bg, hover_t)
+    };
+    let stroke = if !enabled {
+        t.border
+    } else if danger {
+        theme::lerp_color(t.border, t.danger, hover_t.max(0.35))
+    } else {
+        theme::lerp_color(t.border, t.accent, hover_t)
+    };
+    ui.painter().rect(
+        paint,
+        CornerRadius::same(Spacing::CONTROL_ROUNDING as u8),
+        fill,
+        Stroke::new(1.0_f32, stroke),
+        StrokeKind::Inside,
+    );
+    let font = ui.style().text_styles[&egui::TextStyle::Button].clone();
+    let color = if !enabled {
+        t.text_muted
+    } else if danger {
+        t.danger
+    } else {
+        t.accent
+    };
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), font, color);
+    ui.painter().galley(
+        egui::pos2(
+            paint.center().x - galley.size().x * 0.5,
+            paint.center().y - galley.size().y * 0.5,
+        ),
+        galley,
+        color,
+    );
+    if enabled && resp.has_focus() {
+        theme::paint_focus_ring(ui, paint, Spacing::CONTROL_ROUNDING);
+    }
+    if enabled && resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    enabled && resp.clicked()
 }
 
 fn chip_toggle(ui: &mut egui::Ui, label: &str, on: bool) -> bool {
@@ -1356,6 +1935,273 @@ fn kv(ui: &mut egui::Ui, k: &str, v: &str) {
     });
 }
 
+fn copy_icon_btn(ui: &mut egui::Ui) -> bool {
+    let t = ThemeTokens::of(ui.visuals());
+    let font_h = ui.style().text_styles[&egui::TextStyle::Monospace].size;
+    let size = Vec2::splat(font_h + 2.0);
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let hover_t = ui
+        .ctx()
+        .animate_bool_with_time(resp.id.with("hover"), resp.hovered(), 0.12);
+    let color = theme::lerp_color(t.text_muted, t.accent, hover_t);
+    let stroke = Stroke::new(1.0_f32, color);
+    let icon = egui::Rect::from_center_size(rect.center(), Vec2::splat(font_h * 0.92));
+    let w = icon.width();
+    let h = icon.height();
+    let back = egui::Rect::from_min_size(
+        egui::pos2(icon.min.x + w * 0.28, icon.min.y),
+        Vec2::new(w * 0.72, h * 0.72),
+    );
+    let front = egui::Rect::from_min_size(
+        egui::pos2(icon.min.x, icon.min.y + h * 0.28),
+        Vec2::new(w * 0.72, h * 0.72),
+    );
+    let rounding = CornerRadius::same(1);
+    ui.painter()
+        .rect_stroke(back, rounding, stroke, StrokeKind::Inside);
+    ui.painter().rect(
+        front,
+        rounding,
+        t.bg_elevated,
+        stroke,
+        StrokeKind::Inside,
+    );
+    if resp.has_focus() {
+        theme::paint_focus_ring(ui, rect, 2.0);
+    }
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        resp.clone().on_hover_text("复制 HEX");
+    }
+    resp.clicked()
+}
+
+const WIN_BTN_W: f32 = 46.0;
+const WIN_BTN_H: f32 = 32.0;
+
+fn window_chrome(ctx: &egui::Context, t: ThemeTokens) {
+    handle_resize_edges(ctx);
+    let screen = ctx.screen_rect();
+    ctx.layer_painter(egui::LayerId::new(
+        egui::Order::Foreground,
+        Id::new("win_border"),
+    ))
+    .rect_stroke(
+        screen,
+        0.0,
+        Stroke::new(1.0_f32, t.border),
+        StrokeKind::Inside,
+    );
+
+    let strip = egui::Rect::from_min_size(
+        egui::pos2(screen.max.x - WIN_BTN_W * 3.0, screen.min.y),
+        Vec2::new(WIN_BTN_W * 3.0, WIN_BTN_H),
+    );
+    let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+    egui::Area::new(Id::new("win_caption"))
+        .fixed_pos(strip.min)
+        .order(egui::Order::Foreground)
+        .interactable(true)
+        .show(ctx, |ui| {
+            ui.spacing_mut().item_spacing = Vec2::ZERO;
+            ui.horizontal(|ui| {
+                if caption_btn(ui, t, false, CaptionGlyph::Min) {
+                    ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
+                }
+                if caption_btn(
+                    ui,
+                    t,
+                    false,
+                    if maximized {
+                        CaptionGlyph::Restore
+                    } else {
+                        CaptionGlyph::Max
+                    },
+                ) {
+                    ctx.send_viewport_cmd(ViewportCommand::Maximized(!maximized));
+                }
+                if caption_btn(ui, t, true, CaptionGlyph::Close) {
+                    ctx.send_viewport_cmd(ViewportCommand::Close);
+                }
+            });
+        });
+}
+
+fn handle_resize_edges(ctx: &egui::Context) {
+    if ctx.input(|i| i.viewport().maximized.unwrap_or(false)) {
+        return;
+    }
+    let Some(pos) = ctx.pointer_hover_pos() else {
+        return;
+    };
+    let rect = ctx.screen_rect();
+    let grip = 6.0;
+    let left = pos.x <= rect.left() + grip;
+    let right = pos.x >= rect.right() - grip;
+    let top = pos.y <= rect.top() + grip;
+    let bottom = pos.y >= rect.bottom() - grip;
+    let dir = match (left, right, top, bottom) {
+        (true, false, true, false) => Some(egui::ResizeDirection::NorthWest),
+        (false, true, true, false) => Some(egui::ResizeDirection::NorthEast),
+        (true, false, false, true) => Some(egui::ResizeDirection::SouthWest),
+        (false, true, false, true) => Some(egui::ResizeDirection::SouthEast),
+        (true, false, false, false) => Some(egui::ResizeDirection::West),
+        (false, true, false, false) => Some(egui::ResizeDirection::East),
+        (false, false, true, false) => Some(egui::ResizeDirection::North),
+        (false, false, false, true) => Some(egui::ResizeDirection::South),
+        _ => None,
+    };
+    let Some(dir) = dir else {
+        return;
+    };
+    let cursor = match dir {
+        egui::ResizeDirection::North | egui::ResizeDirection::South => {
+            egui::CursorIcon::ResizeVertical
+        }
+        egui::ResizeDirection::East | egui::ResizeDirection::West => {
+            egui::CursorIcon::ResizeHorizontal
+        }
+        egui::ResizeDirection::NorthEast | egui::ResizeDirection::SouthWest => {
+            egui::CursorIcon::ResizeNeSw
+        }
+        egui::ResizeDirection::NorthWest | egui::ResizeDirection::SouthEast => {
+            egui::CursorIcon::ResizeNwSe
+        }
+    };
+    ctx.set_cursor_icon(cursor);
+    if ctx.input(|i| i.pointer.primary_pressed()) {
+        ctx.send_viewport_cmd(ViewportCommand::BeginResize(dir));
+    }
+}
+
+#[derive(Clone, Copy)]
+enum CaptionGlyph {
+    Min,
+    Max,
+    Restore,
+    Close,
+}
+
+fn caption_btn(ui: &mut egui::Ui, t: ThemeTokens, is_close: bool, glyph: CaptionGlyph) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(WIN_BTN_W, WIN_BTN_H), Sense::click());
+    let hover = resp.hovered();
+    let fill = if hover && is_close {
+        t.danger
+    } else if hover {
+        t.hover_bg
+    } else {
+        Color32::TRANSPARENT
+    };
+    ui.painter().rect_filled(rect, 0.0, fill);
+    let color = if hover && is_close {
+        Color32::WHITE
+    } else {
+        t.text_primary
+    };
+    let c = rect.center();
+    let stroke = Stroke::new(1.15_f32, color);
+    match glyph {
+        CaptionGlyph::Min => {
+            ui.painter().line_segment(
+                [egui::pos2(c.x - 5.0, c.y), egui::pos2(c.x + 5.0, c.y)],
+                stroke,
+            );
+        }
+        CaptionGlyph::Max => {
+            let r = egui::Rect::from_center_size(c, Vec2::splat(10.0));
+            ui.painter()
+                .rect_stroke(r, 0.0, stroke, StrokeKind::Outside);
+        }
+        CaptionGlyph::Restore => {
+            let back = egui::Rect::from_center_size(c + Vec2::new(1.5, -1.5), Vec2::splat(8.0));
+            let front = egui::Rect::from_center_size(c + Vec2::new(-1.5, 1.5), Vec2::splat(8.0));
+            ui.painter()
+                .rect_stroke(back, 0.0, stroke, StrokeKind::Outside);
+            ui.painter().rect(
+                front,
+                0.0,
+                if hover { t.hover_bg } else { t.bg_primary },
+                stroke,
+                StrokeKind::Outside,
+            );
+        }
+        CaptionGlyph::Close => {
+            ui.painter().line_segment(
+                [
+                    egui::pos2(c.x - 4.5, c.y - 4.5),
+                    egui::pos2(c.x + 4.5, c.y + 4.5),
+                ],
+                stroke,
+            );
+            ui.painter().line_segment(
+                [
+                    egui::pos2(c.x + 4.5, c.y - 4.5),
+                    egui::pos2(c.x - 4.5, c.y + 4.5),
+                ],
+                stroke,
+            );
+        }
+    }
+    if hover {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp.clicked()
+}
+
+fn theme_toggle_btn(ui: &mut egui::Ui, dark_mode: bool) -> bool {
+    let t = ThemeTokens::of(ui.visuals());
+    let size = Vec2::splat(Spacing::BTN_HEIGHT);
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let hover_t = ui
+        .ctx()
+        .animate_bool_with_time(resp.id.with("hover"), resp.hovered(), 0.12);
+    let pressed = resp.is_pointer_button_down_on();
+    let paint = if pressed { rect.shrink(1.0) } else { rect };
+    let fill = theme::lerp_color(t.bg_secondary, t.hover_bg, hover_t);
+    let stroke = theme::lerp_color(t.border, t.accent, hover_t);
+    ui.painter().rect(
+        paint,
+        CornerRadius::same(Spacing::CONTROL_ROUNDING as u8),
+        fill,
+        Stroke::new(1.0_f32, stroke),
+        StrokeKind::Inside,
+    );
+    let color = theme::lerp_color(t.text_primary, t.accent, hover_t);
+    let c = paint.center();
+    if dark_mode {
+        ui.painter()
+            .circle_stroke(c, 4.5, Stroke::new(1.2_f32, color));
+        for i in 0..8 {
+            let a = i as f32 * std::f32::consts::PI / 4.0;
+            let inner = 6.5;
+            let outer = 9.0;
+            ui.painter().line_segment(
+                [
+                    c + inner * Vec2::angled(a),
+                    c + outer * Vec2::angled(a),
+                ],
+                Stroke::new(1.2_f32, color),
+            );
+        }
+    } else {
+        ui.painter().circle_filled(c + Vec2::new(-1.2, 0.0), 6.0, color);
+        ui.painter()
+            .circle_filled(c + Vec2::new(2.2, -1.6), 5.0, fill);
+    }
+    if resp.has_focus() {
+        theme::paint_focus_ring(ui, paint, Spacing::CONTROL_ROUNDING);
+    }
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        resp.clone().on_hover_text(if dark_mode {
+            "切换浅色"
+        } else {
+            "切换深色"
+        });
+    }
+    resp.clicked()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1388,6 +2234,18 @@ mod tests {
             image_name: String::new(),
             image_colors: Vec::new(),
             image_error: None,
+            fav_pending: None,
+            fav_pick_move: false,
+            fav_new_group: String::new(),
+            fav_create_open: false,
+            fav_delete_open: false,
+            fav_delete_target: None,
+            fav_filter: None,
+            fav_groups: Vec::new(),
+            detail_from_fav: false,
+            hex_jump_open: false,
+            hex_jump_input: String::new(),
+            hex_jump_focus: false,
         };
 
         for page in [

@@ -92,7 +92,7 @@ python scripts\build_colors.py
 1. 互补色（色相 +180°）、类似色（±30°）、三元色（±120°）
 2. 9 档明度色阶
 
-结果色块同样可点进详情。HEX 旁可屏幕取色。可开红色盲 / 绿色盲 / 蓝色盲预览。
+结果色块同样可点进详情。HEX 旁可屏幕取色。可开红色盲 / 绿色盲 / 蓝色盲预览。`Ctrl+F` 跳到本页并弹出 HEX 输入框。
 
 ### 对色
 
@@ -108,7 +108,7 @@ python scripts\build_colors.py
 
 ### 收藏
 
-详情弹窗可收藏到本机 `%APPDATA%\color-tools\favorites.json`。侧栏「收藏」页浏览已存色号。
+详情弹窗点「收藏」时选择分组。收藏页分组为横向可滑动列表，右侧 + 新建、− 删除；从收藏打开详情可移动分组。数据保存在本机 `%APPDATA%\color-tools\favorites.json`。
 
 ### 多格式复制
 
@@ -119,6 +119,8 @@ python scripts\build_colors.py
 配色 / 对色 / 对比度页点「取色」，在屏幕任意位置单击取样，Esc 取消。
 
 ## 界面
+
+无系统标题栏，右上角自绘最小化 / 最大化 / 关闭。左下角图标切换深浅色。窗口与 exe 使用 `assets/icon.png` / `assets/icon.ico`。
 
 布局线框：[`docs/ui-layout.html`](docs/ui-layout.html)。批次 3 再按你改过的线框微调间距。
 
