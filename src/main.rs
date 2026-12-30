@@ -3,6 +3,7 @@
 mod app;
 mod color;
 mod favorites;
+mod image_palette;
 mod picker;
 mod theme;
 

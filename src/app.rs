@@ -1,8 +1,10 @@
 use crate::color::{
-    contrast_ratio, export_snippets, harmony_from_hex, hsl_label, nearest_all, parse_hex, rgb_label,
-    rgb_to_hex, wcag_pass, ColorEntry, ColorSystem, Library,
+    contrast_ratio, export_snippets, find_by_query, harmony_from_hex, hsl_label, hsl_to_rgb,
+    nearest_all, nearest_cross, parse_hex, rgb_label, rgb_to_hex, rgb_to_hsl, simulate_cvd,
+    wcag_pass, ColorEntry, ColorSystem, CvdKind, Library,
 };
 use crate::favorites::{self, Favorite};
+use crate::image_palette;
 use crate::picker::{PickEvent, ScreenPicker};
 use crate::theme::{self, Spacing, ThemeTokens};
 use eframe::egui::{
@@ -22,6 +24,7 @@ enum Page {
     Series,
     Harmony,
     Match,
+    Image,
     Contrast,
     Favorites,
 }
@@ -32,6 +35,7 @@ impl Page {
             Self::Series => "色系",
             Self::Harmony => "配色方案",
             Self::Match => "对色",
+            Self::Image => "图片",
             Self::Contrast => "对比度",
             Self::Favorites => "收藏",
         }
@@ -42,6 +46,7 @@ impl Page {
             Self::Series => "浏览色卡",
             Self::Harmony => "关系色与色阶",
             Self::Match => "最近官方色号",
+            Self::Image => "主色提取",
             Self::Contrast => "WCAG 检测",
             Self::Favorites => "本地方案板",
         }
@@ -50,8 +55,9 @@ impl Page {
     fn caption(self) -> &'static str {
         match self {
             Self::Series => "选择色系后浏览色块，点击查看详情。",
-            Self::Harmony => "输入 HEX，计算互补 / 类似 / 三元色与明度色阶。",
-            Self::Match => "按 CIEDE2000 在四个色系中找最接近的官方色号。",
+            Self::Harmony => "输入 HEX 或拖动 HSL，计算互补 / 类似 / 三元色与明度色阶。",
+            Self::Match => "用 HEX、取色或官方色号，按 CIEDE2000 找最近色。",
+            Self::Image => "打开图片提取主色，可对到官方色号或送去配色。",
             Self::Contrast => "检测前景与背景的 WCAG 对比度。",
             Self::Favorites => "收藏的色号保存在本机，方便下次使用。",
         }
@@ -73,6 +79,15 @@ pub struct ColorToolsApp {
     favorites: Vec<Favorite>,
     picker: ScreenPicker,
     pick_target: HexField,
+    hsl: (f32, f32, f32),
+    hsl_src_hex: Option<String>,
+    code_query: String,
+    match_from: Option<(ColorSystem, String)>,
+    cvd: CvdKind,
+    image_tex: Option<egui::TextureHandle>,
+    image_name: String,
+    image_colors: Vec<ColorEntry>,
+    image_error: Option<String>,
 }
 
 impl ColorToolsApp {
@@ -94,6 +109,15 @@ impl ColorToolsApp {
             favorites: favorites::load(),
             picker: ScreenPicker::default(),
             pick_target: HexField::Working,
+            hsl: rgb_to_hsl([0x3B, 0x82, 0xF6]),
+            hsl_src_hex: Some("#3B82F6".to_owned()),
+            code_query: String::new(),
+            match_from: None,
+            cvd: CvdKind::None,
+            image_tex: None,
+            image_name: String::new(),
+            image_colors: Vec::new(),
+            image_error: None,
         }
     }
 
@@ -141,6 +165,7 @@ impl ColorToolsApp {
                             Page::Series,
                             Page::Harmony,
                             Page::Match,
+                            Page::Image,
                             Page::Contrast,
                             Page::Favorites,
                         ] {
@@ -217,6 +242,7 @@ impl ColorToolsApp {
                     Page::Series => self.ui_series(ui),
                     Page::Harmony => self.ui_harmony(ui, ctx),
                     Page::Match => self.ui_match(ui, ctx),
+                    Page::Image => self.ui_image(ui, ctx),
                     Page::Contrast => self.ui_contrast(ui, ctx),
                     Page::Favorites => self.ui_favorites(ui),
                 }
@@ -238,7 +264,10 @@ impl ColorToolsApp {
     fn apply_rgb(&mut self, rgb: [u8; 3], system: &str) {
         let hex = rgb_to_hex(rgb);
         match self.pick_target {
-            HexField::Working => self.hex_input = hex,
+            HexField::Working => {
+                self.hex_input = hex;
+                self.match_from = None;
+            }
             HexField::Fg => self.fg_hex = hex,
             HexField::Bg => self.bg_hex = hex,
         }
@@ -265,34 +294,107 @@ impl ColorToolsApp {
 
     fn hex_pick_row(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, field: HexField) -> bool {
         let picking = self.picker.is_active();
-        let value = match field {
-            HexField::Working => &mut self.hex_input,
-            HexField::Fg => &mut self.fg_hex,
-            HexField::Bg => &mut self.bg_hex,
-        };
-        let hex_ok = parse_hex(value).is_some();
         let mut start = false;
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new("HEX")
-                    .text_style(theme::text_style_caption())
-                    .color(ThemeTokens::of(ui.visuals()).text_muted),
-            );
-            theme::labeled_text_edit(ui, value, 160.0, "#RRGGBB", !hex_ok);
-            if theme::secondary_button(ui, !picking, if picking { "取色中" } else { "取色" }, 72.0)
+        let mut changed = false;
+        let hex_ok;
+        {
+            let value = match field {
+                HexField::Working => &mut self.hex_input,
+                HexField::Fg => &mut self.fg_hex,
+                HexField::Bg => &mut self.bg_hex,
+            };
+            hex_ok = parse_hex(value).is_some();
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("HEX")
+                        .text_style(theme::text_style_caption())
+                        .color(ThemeTokens::of(ui.visuals()).text_muted),
+                );
+                changed =
+                    theme::labeled_text_edit(ui, value, 160.0, "#RRGGBB", !hex_ok).changed();
+                if theme::secondary_button(
+                    ui,
+                    !picking,
+                    if picking { "取色中" } else { "取色" },
+                    72.0,
+                )
                 .clicked()
-            {
-                start = true;
+                {
+                    start = true;
+                }
+            });
+            if !hex_ok {
+                ui.add_space(Spacing::XS);
+                theme::inline_error(ui, "请输入 #RGB 或 #RRGGBB");
             }
-        });
-        if !hex_ok {
-            ui.add_space(Spacing::XS);
-            theme::inline_error(ui, "请输入 #RGB 或 #RRGGBB");
+        }
+        if changed && field == HexField::Working {
+            self.match_from = None;
         }
         if start {
             self.start_pick(ctx, field);
         }
         hex_ok
+    }
+
+    fn hsl_sliders(&mut self, ui: &mut egui::Ui) {
+        let Some(rgb) = parse_hex(&self.hex_input) else {
+            return;
+        };
+        if self.hsl_src_hex.as_deref() != Some(self.hex_input.as_str()) {
+            self.hsl = rgb_to_hsl(rgb);
+            self.hsl_src_hex = Some(self.hex_input.clone());
+        }
+        let mut h = self.hsl.0;
+        let mut s = self.hsl.1 * 100.0;
+        let mut l = self.hsl.2 * 100.0;
+        ui.add_space(Spacing::SM);
+        let mut changed = false;
+        changed |= ui
+            .add(
+                egui::Slider::new(&mut h, 0.0..=360.0)
+                    .text("色相")
+                    .suffix("°")
+                    .step_by(1.0),
+            )
+            .changed();
+        changed |= ui
+            .add(
+                egui::Slider::new(&mut s, 0.0..=100.0)
+                    .text("饱和度")
+                    .suffix("%")
+                    .step_by(1.0),
+            )
+            .changed();
+        changed |= ui
+            .add(
+                egui::Slider::new(&mut l, 0.0..=100.0)
+                    .text("明度")
+                    .suffix("%")
+                    .step_by(1.0),
+            )
+            .changed();
+        if changed {
+            self.hsl = (h, (s / 100.0).clamp(0.0, 1.0), (l / 100.0).clamp(0.0, 1.0));
+            self.hex_input = rgb_to_hex(hsl_to_rgb(self.hsl.0, self.hsl.1, self.hsl.2));
+            self.hsl_src_hex = Some(self.hex_input.clone());
+            self.match_from = None;
+        }
+    }
+
+    fn cvd_chips(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new("色盲模拟")
+                    .text_style(theme::text_style_caption())
+                    .color(ThemeTokens::of(ui.visuals()).text_muted),
+            );
+            for kind in CvdKind::ALL {
+                if chip_toggle(ui, kind.label(), self.cvd == kind) {
+                    self.cvd = kind;
+                }
+            }
+        });
     }
 
     fn schedule_copy_toast(&mut self, ctx: &egui::Context) {
@@ -470,7 +572,7 @@ impl ColorToolsApp {
                             if i >= colors.len() {
                                 break;
                             }
-                            if color_swatch(ui, colors[i]) {
+                            if color_swatch(ui, colors[i], self.cvd) {
                                 pending = Some(colors[i].clone());
                             }
                         }
@@ -491,6 +593,11 @@ impl ColorToolsApp {
                 let mut hex_ok = false;
                 theme::section_card(ui, "输入", |ui| {
                     hex_ok = self.hex_pick_row(ui, ctx, HexField::Working);
+                    if hex_ok {
+                        self.hsl_sliders(ui);
+                    }
+                    ui.add_space(Spacing::SM);
+                    self.cvd_chips(ui);
                 });
 
                 if !hex_ok {
@@ -511,6 +618,7 @@ impl ColorToolsApp {
                 };
 
                 ui.add_space(Spacing::SM);
+                let cvd = self.cvd;
                 harmony_group(
                     ui,
                     "互补色",
@@ -518,6 +626,7 @@ impl ColorToolsApp {
                     &mut self.detail,
                     &mut self.detail_system,
                     "配色",
+                    cvd,
                 );
                 ui.add_space(Spacing::SM);
                 harmony_group(
@@ -527,6 +636,7 @@ impl ColorToolsApp {
                     &mut self.detail,
                     &mut self.detail_system,
                     "配色",
+                    cvd,
                 );
                 ui.add_space(Spacing::SM);
                 harmony_group(
@@ -536,10 +646,18 @@ impl ColorToolsApp {
                     &mut self.detail,
                     &mut self.detail_system,
                     "配色",
+                    cvd,
                 );
                 ui.add_space(Spacing::SM);
                 theme::section_card(ui, "色阶", |ui| {
-                    scale_bar(ui, &h.scale, &mut self.detail, &mut self.detail_system, "配色");
+                    scale_bar(
+                        ui,
+                        &h.scale,
+                        &mut self.detail,
+                        &mut self.detail_system,
+                        "配色",
+                        cvd,
+                    );
                 });
             });
     }
@@ -569,7 +687,7 @@ impl ColorToolsApp {
                 let preview = egui::Rect::from_min_size(ui.cursor().min, Vec2::new(300.0, 72.0));
                 ui.allocate_rect(preview, Sense::hover());
                 ui.painter()
-                    .rect_filled(preview, CornerRadius::same(6), color.color32());
+                    .rect_filled(preview, CornerRadius::same(6), display_color32(&color, self.cvd));
                 ui.painter().rect_stroke(
                     preview,
                     CornerRadius::same(6),
@@ -644,6 +762,7 @@ impl ColorToolsApp {
                     if hex_ok {
                         if let Some(rgb) = parse_hex(&self.hex_input) {
                             ui.add_space(Spacing::SM);
+                            let shown = simulate_cvd(rgb, self.cvd);
                             let (rect, _) = ui.allocate_exact_size(
                                 Vec2::new(ui.available_width().min(320.0), 40.0),
                                 Sense::hover(),
@@ -651,31 +770,204 @@ impl ColorToolsApp {
                             ui.painter().rect_filled(
                                 rect,
                                 CornerRadius::same(6),
-                                Color32::from_rgb(rgb[0], rgb[1], rgb[2]),
+                                Color32::from_rgb(shown[0], shown[1], shown[2]),
                             );
                         }
                     }
+                    ui.add_space(Spacing::SM);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("色号")
+                                .text_style(theme::text_style_caption())
+                                .color(ThemeTokens::of(ui.visuals()).text_muted),
+                        );
+                        theme::labeled_text_edit(
+                            ui,
+                            &mut self.code_query,
+                            220.0,
+                            "PANTONE / RAL / NCS / Munsell",
+                            false,
+                        );
+                    });
+                    if !self.code_query.trim().is_empty() {
+                        ui.add_space(Spacing::XS);
+                        let hits = find_by_query(&self.library, &self.code_query, 8);
+                        if hits.is_empty() {
+                            theme::inline_error(ui, "没有匹配的官方色号");
+                        } else {
+                            let mut picked: Option<(ColorSystem, ColorEntry)> = None;
+                            for (sys, entry) in &hits {
+                                if code_hit_row(ui, *sys, entry, self.cvd) {
+                                    picked = Some((*sys, entry.clone()));
+                                }
+                            }
+                            if let Some((sys, entry)) = picked {
+                                self.hex_input = entry.hex.clone();
+                                self.match_from = Some((sys, entry.code.clone()));
+                                hex_ok = true;
+                            }
+                        }
+                    }
+                    ui.add_space(Spacing::SM);
+                    self.cvd_chips(ui);
                 });
                 if !hex_ok {
                     ui.add_space(Spacing::SM);
                     theme::card(ui, |ui| {
-                        theme::empty_state(ui, "等待有效 HEX", "输入颜色或使用取色。", None);
+                        theme::empty_state(
+                            ui,
+                            "等待样品",
+                            "输入 HEX、取色，或搜索官方色号。",
+                            None,
+                        );
                     });
                     return;
                 }
                 let Some(rgb) = parse_hex(&self.hex_input) else {
                     return;
                 };
+                let from = self.match_from.clone();
+                if let Some((sys, code)) = from {
+                    ui.add_space(Spacing::SM);
+                    theme::section_card(ui, "其他色系", |ui| {
+                        ui.label(
+                            RichText::new(format!("来自 {}  {}", sys.label(), code))
+                                .text_style(theme::text_style_caption())
+                                .color(ThemeTokens::of(ui.visuals()).text_muted),
+                        );
+                        ui.add_space(Spacing::XS);
+                        let cross = nearest_cross(&self.library, sys, rgb, 3);
+                        for other in ColorSystem::ALL {
+                            if other == sys {
+                                continue;
+                            }
+                            ui.add_space(Spacing::XS);
+                            ui.label(
+                                RichText::new(other.label())
+                                    .strong()
+                                    .color(ThemeTokens::of(ui.visuals()).text_primary),
+                            );
+                            for hit in cross.iter().filter(|h| h.system == other) {
+                                if match_row(ui, hit, self.cvd) {
+                                    self.open_detail(hit.entry.clone(), other.label());
+                                }
+                            }
+                        }
+                    });
+                }
                 let hits = nearest_all(&self.library, rgb, 3);
                 for sys in ColorSystem::ALL {
                     ui.add_space(Spacing::SM);
                     theme::section_card(ui, sys.label(), |ui| {
                         for hit in hits.iter().filter(|h| h.system == sys) {
-                            if match_row(ui, hit) {
+                            if match_row(ui, hit, self.cvd) {
                                 self.open_detail(hit.entry.clone(), sys.label());
                             }
                         }
                     });
+                }
+            });
+    }
+
+    fn ui_image(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        egui::ScrollArea::vertical()
+            .id_salt("image_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                theme::section_card(ui, "打开", |ui| {
+                    ui.horizontal(|ui| {
+                        if theme::secondary_button(ui, true, "打开图片", 96.0).clicked() {
+                            if let Some(path) = image_palette::pick_path() {
+                                match image_palette::load(&path) {
+                                    Ok(loaded) => {
+                                        self.image_tex = Some(ctx.load_texture(
+                                            "image_palette",
+                                            loaded.preview,
+                                            egui::TextureOptions::LINEAR,
+                                        ));
+                                        self.image_name = loaded.name;
+                                        self.image_colors = loaded.colors;
+                                        self.image_error = None;
+                                    }
+                                    Err(err) => {
+                                        self.image_error = Some(err);
+                                        self.image_tex = None;
+                                        self.image_colors.clear();
+                                    }
+                                }
+                            }
+                        }
+                        if !self.image_name.is_empty() {
+                            ui.label(
+                                RichText::new(&self.image_name)
+                                    .text_style(theme::text_style_caption())
+                                    .color(ThemeTokens::of(ui.visuals()).text_muted),
+                            );
+                        }
+                    });
+                    if let Some(err) = &self.image_error {
+                        ui.add_space(Spacing::XS);
+                        theme::inline_error(ui, err);
+                    }
+                    ui.add_space(Spacing::SM);
+                    self.cvd_chips(ui);
+                });
+
+                if let Some(tex) = &self.image_tex {
+                    ui.add_space(Spacing::SM);
+                    theme::section_card(ui, "预览", |ui| {
+                        let max_w = ui.available_width().min(480.0);
+                        let size = tex.size_vec2();
+                        let scale = (max_w / size.x).min(1.0);
+                        ui.image((tex.id(), size * scale));
+                    });
+                }
+
+                if self.image_colors.is_empty() {
+                    ui.add_space(Spacing::SM);
+                    theme::card(ui, |ui| {
+                        theme::empty_state(
+                            ui,
+                            "还没有图片",
+                            "打开 PNG / JPG / BMP，提取 6 个主色。",
+                            None,
+                        );
+                    });
+                    return;
+                }
+
+                ui.add_space(Spacing::SM);
+                let mut pending: Option<ColorEntry> = None;
+                let mut use_as_working: Option<String> = None;
+                theme::section_card(ui, "主色", |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::splat(Spacing::SM);
+                        for c in &self.image_colors {
+                            if color_swatch(ui, c, self.cvd) {
+                                pending = Some(c.clone());
+                            }
+                        }
+                    });
+                    ui.add_space(Spacing::SM);
+                    ui.horizontal_wrapped(|ui| {
+                        for c in &self.image_colors {
+                            if theme::secondary_button(ui, true, &c.code, 72.0).clicked() {
+                                use_as_working = Some(c.hex.clone());
+                            }
+                        }
+                    });
+                    ui.label(
+                        RichText::new("点色块看详情；点按钮把该色送去配色方案。")
+                            .text_style(theme::text_style_caption())
+                            .color(ThemeTokens::of(ui.visuals()).text_muted),
+                    );
+                });
+                if let Some(entry) = pending {
+                    self.open_detail(entry, "图片");
+                }
+                if let Some(hex) = use_as_working {
+                    self.hex_input = hex;
+                    self.page = Page::Harmony;
                 }
             });
     }
@@ -782,7 +1074,7 @@ impl ColorToolsApp {
                             }
                             let entry = self.favorites[i].to_entry();
                             let sys = self.favorites[i].system.clone();
-                            if color_swatch(ui, &entry) {
+                            if color_swatch(ui, &entry, self.cvd) {
                                 self.open_detail(entry, &sys);
                             }
                         }
@@ -800,12 +1092,13 @@ fn harmony_group(
     detail: &mut Option<ColorEntry>,
     detail_system: &mut String,
     system: &str,
+    cvd: CvdKind,
 ) {
     theme::section_card(ui, title, |ui| {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = Vec2::splat(Spacing::SM);
             for c in colors {
-                if color_swatch(ui, c) {
+                if color_swatch(ui, c, cvd) {
                     *detail = Some(c.clone());
                     *detail_system = system.to_owned();
                 }
@@ -820,6 +1113,7 @@ fn scale_bar(
     detail: &mut Option<ColorEntry>,
     detail_system: &mut String,
     system: &str,
+    cvd: CvdKind,
 ) {
     let t = ThemeTokens::of(ui.visuals());
     let h = 48.0;
@@ -828,7 +1122,7 @@ fn scale_bar(
     let w = rect.width() / n;
     for (i, c) in scale.iter().enumerate() {
         let r = egui::Rect::from_min_size(rect.min + Vec2::new(i as f32 * w, 0.0), Vec2::new(w, h));
-        ui.painter().rect_filled(r, 0.0, c.color32());
+        ui.painter().rect_filled(r, 0.0, display_color32(c, cvd));
         let resp = ui
             .interact(r, ui.id().with(("scale", i)), Sense::click())
             .on_hover_text(&c.hex);
@@ -848,7 +1142,15 @@ fn scale_bar(
     );
 }
 
-fn color_swatch(ui: &mut egui::Ui, color: &ColorEntry) -> bool {
+fn display_color32(color: &ColorEntry, cvd: CvdKind) -> Color32 {
+    let Some(rgb) = color.rgb() else {
+        return color.color32();
+    };
+    let [r, g, b] = simulate_cvd(rgb, cvd);
+    Color32::from_rgb(r, g, b)
+}
+
+fn color_swatch(ui: &mut egui::Ui, color: &ColorEntry, cvd: CvdKind) -> bool {
     let t = ThemeTokens::of(ui.visuals());
     let size = Vec2::new(Spacing::SWATCH_W, Spacing::SWATCH_H + 22.0);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
@@ -866,7 +1168,7 @@ fn color_swatch(ui: &mut egui::Ui, color: &ColorEntry) -> bool {
         ui.painter()
             .rect_filled(paint, CornerRadius::same(6), bg);
         ui.painter()
-            .rect_filled(chip, CornerRadius::same(4), color.color32());
+            .rect_filled(chip, CornerRadius::same(4), display_color32(color, cvd));
         let stroke_c = theme::lerp_color(t.border, t.accent, hover_t);
         ui.painter().rect_stroke(
             chip,
@@ -947,7 +1249,36 @@ fn chip_toggle(ui: &mut egui::Ui, label: &str, on: bool) -> bool {
     resp.clicked()
 }
 
-fn match_row(ui: &mut egui::Ui, hit: &crate::color::MatchHit) -> bool {
+fn code_hit_row(ui: &mut egui::Ui, sys: ColorSystem, entry: &ColorEntry, cvd: CvdKind) -> bool {
+    let t = ThemeTokens::of(ui.visuals());
+    let row = egui::Rect::from_min_size(ui.cursor().min, Vec2::new(ui.available_width(), 40.0));
+    let resp = ui.allocate_rect(row, Sense::click());
+    let hover_t = ui
+        .ctx()
+        .animate_bool_with_time(resp.id.with("hover"), resp.hovered(), 0.12);
+    let fill = theme::lerp_color(Color32::TRANSPARENT, t.hover_bg, hover_t);
+    ui.painter()
+        .rect_filled(resp.rect, CornerRadius::same(6), fill);
+    let sw = egui::Rect::from_min_size(
+        egui::pos2(resp.rect.left() + 8.0, resp.rect.top() + 6.0),
+        Vec2::splat(28.0),
+    );
+    ui.painter()
+        .rect_filled(sw, CornerRadius::same(4), display_color32(entry, cvd));
+    ui.painter().text(
+        egui::pos2(sw.right() + 10.0, resp.rect.center().y),
+        Align2::LEFT_CENTER,
+        format!("{}  {}  {}", sys.label(), entry.code, entry.hex),
+        ui.style().text_styles[&theme::text_style_caption()].clone(),
+        t.text_primary,
+    );
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp.clicked()
+}
+
+fn match_row(ui: &mut egui::Ui, hit: &crate::color::MatchHit, cvd: CvdKind) -> bool {
     let t = ThemeTokens::of(ui.visuals());
     let row = egui::Rect::from_min_size(ui.cursor().min, Vec2::new(ui.available_width(), 52.0));
     let resp = ui.allocate_rect(row, Sense::click());
@@ -962,7 +1293,7 @@ fn match_row(ui: &mut egui::Ui, hit: &crate::color::MatchHit) -> bool {
         Vec2::splat(36.0),
     );
     ui.painter()
-        .rect_filled(sw, CornerRadius::same(4), hit.entry.color32());
+        .rect_filled(sw, CornerRadius::same(4), display_color32(&hit.entry, cvd));
     ui.painter().text(
         egui::pos2(sw.right() + 10.0, resp.rect.top() + 14.0),
         Align2::LEFT_CENTER,
@@ -1048,12 +1379,22 @@ mod tests {
             favorites: Vec::new(),
             picker: ScreenPicker::default(),
             pick_target: HexField::Working,
+            hsl: rgb_to_hsl([0x3B, 0x82, 0xF6]),
+            hsl_src_hex: Some("#3B82F6".to_owned()),
+            code_query: String::new(),
+            match_from: None,
+            cvd: CvdKind::None,
+            image_tex: None,
+            image_name: String::new(),
+            image_colors: Vec::new(),
+            image_error: None,
         };
 
         for page in [
             Page::Series,
             Page::Harmony,
             Page::Match,
+            Page::Image,
             Page::Contrast,
             Page::Favorites,
         ] {

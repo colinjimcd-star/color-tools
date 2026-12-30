@@ -1,6 +1,6 @@
 [package]
 name = "color-tools"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2021"
 description = "Desktop color tools: color systems and harmony"
 
@@ -8,3 +8,5 @@ description = "Desktop color tools: color systems and harmony"
 eframe = "0.31"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp"] }
+rfd = "0.15"

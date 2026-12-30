@@ -226,6 +226,187 @@ pub fn nearest_all(lib: &Library, rgb: [u8; 3], n_per_system: usize) -> Vec<Matc
     out
 }
 
+/// Nearest official colors in every system except `source`.
+pub fn nearest_cross(
+    lib: &Library,
+    source: ColorSystem,
+    rgb: [u8; 3],
+    n_per_system: usize,
+) -> Vec<MatchHit> {
+    nearest_all(lib, rgb, n_per_system)
+        .into_iter()
+        .filter(|h| h.system != source)
+        .collect()
+}
+
+/// Search official codes / names. Lower score is a better match.
+pub fn find_by_query(lib: &Library, query: &str, limit: usize) -> Vec<(ColorSystem, ColorEntry)> {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() || limit == 0 {
+        return Vec::new();
+    }
+    let mut scored: Vec<(u8, ColorSystem, ColorEntry)> = Vec::new();
+    for sys in ColorSystem::ALL {
+        for c in lib.get(sys) {
+            let code = c.code.to_lowercase();
+            let name = c.name.to_lowercase();
+            let score = if code == q {
+                0
+            } else if code.starts_with(&q) {
+                1
+            } else if code.contains(&q) {
+                2
+            } else if !name.is_empty() && name.contains(&q) {
+                3
+            } else {
+                continue;
+            };
+            scored.push((score, sys, c.clone()));
+        }
+    }
+    scored.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.2.code.cmp(&b.2.code)));
+    scored.truncate(limit);
+    scored.into_iter().map(|(_, sys, c)| (sys, c)).collect()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum CvdKind {
+    None,
+    Protanopia,
+    Deuteranopia,
+    Tritanopia,
+}
+
+impl CvdKind {
+    pub const ALL: [Self; 4] = [
+        Self::None,
+        Self::Protanopia,
+        Self::Deuteranopia,
+        Self::Tritanopia,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::None => "无",
+            Self::Protanopia => "红色盲",
+            Self::Deuteranopia => "绿色盲",
+            Self::Tritanopia => "蓝色盲",
+        }
+    }
+}
+
+/// sRGB matrix simulation (classic daltonize coefficients).
+pub fn simulate_cvd(rgb: [u8; 3], kind: CvdKind) -> [u8; 3] {
+    let m = match kind {
+        CvdKind::None => return rgb,
+        CvdKind::Protanopia => [
+            [0.567, 0.433, 0.0],
+            [0.558, 0.442, 0.0],
+            [0.0, 0.242, 0.758],
+        ],
+        CvdKind::Deuteranopia => [
+            [0.625, 0.375, 0.0],
+            [0.700, 0.300, 0.0],
+            [0.0, 0.300, 0.700],
+        ],
+        CvdKind::Tritanopia => [
+            [0.950, 0.050, 0.0],
+            [0.0, 0.433, 0.567],
+            [0.0, 0.475, 0.525],
+        ],
+    };
+    let r = rgb[0] as f32 / 255.0;
+    let g = rgb[1] as f32 / 255.0;
+    let b = rgb[2] as f32 / 255.0;
+    let out = |row: [f32; 3]| {
+        (row[0] * r + row[1] * g + row[2] * b)
+            .clamp(0.0, 1.0)
+            .mul_add(255.0, 0.0)
+            .round() as u8
+    };
+    [out(m[0]), out(m[1]), out(m[2])]
+}
+
+/// k-means on sampled RGB pixels, largest clusters first.
+pub fn dominant_colors(pixels: &[[u8; 3]], k: usize) -> Vec<[u8; 3]> {
+    if pixels.is_empty() || k == 0 {
+        return Vec::new();
+    }
+    let k = k.min(pixels.len()).min(8);
+    let mut centers: Vec<[f32; 3]> = (0..k)
+        .map(|i| {
+            let p = pixels[i * (pixels.len() - 1) / (k.max(1) - 1).max(1)];
+            [p[0] as f32, p[1] as f32, p[2] as f32]
+        })
+        .collect();
+    if k == 1 {
+        centers[0] = [
+            pixels[0][0] as f32,
+            pixels[0][1] as f32,
+            pixels[0][2] as f32,
+        ];
+    }
+    let mut assign = vec![0usize; pixels.len()];
+    for _ in 0..12 {
+        for (i, p) in pixels.iter().enumerate() {
+            let mut best = 0;
+            let mut best_d = f32::MAX;
+            for (ci, c) in centers.iter().enumerate() {
+                let d = (p[0] as f32 - c[0]).powi(2)
+                    + (p[1] as f32 - c[1]).powi(2)
+                    + (p[2] as f32 - c[2]).powi(2);
+                if d < best_d {
+                    best_d = d;
+                    best = ci;
+                }
+            }
+            assign[i] = best;
+        }
+        let mut sum = vec![[0.0f32; 3]; k];
+        let mut cnt = vec![0u32; k];
+        for (i, p) in pixels.iter().enumerate() {
+            let a = assign[i];
+            sum[a][0] += p[0] as f32;
+            sum[a][1] += p[1] as f32;
+            sum[a][2] += p[2] as f32;
+            cnt[a] += 1;
+        }
+        for ci in 0..k {
+            if cnt[ci] > 0 {
+                let n = cnt[ci] as f32;
+                centers[ci] = [sum[ci][0] / n, sum[ci][1] / n, sum[ci][2] / n];
+            }
+        }
+    }
+    let mut ranked: Vec<(u32, [u8; 3])> = (0..k)
+        .map(|ci| {
+            let cnt = assign.iter().filter(|a| **a == ci).count() as u32;
+            (
+                cnt,
+                [
+                    centers[ci][0].round().clamp(0.0, 255.0) as u8,
+                    centers[ci][1].round().clamp(0.0, 255.0) as u8,
+                    centers[ci][2].round().clamp(0.0, 255.0) as u8,
+                ],
+            )
+        })
+        .filter(|(cnt, _)| *cnt > 0)
+        .collect();
+    ranked.sort_by(|a, b| b.0.cmp(&a.0));
+    let mut out = Vec::new();
+    for (_, rgb) in ranked {
+        if out.iter().all(|p: &[u8; 3]| {
+            (p[0] as i16 - rgb[0] as i16).abs()
+                + (p[1] as i16 - rgb[1] as i16).abs()
+                + (p[2] as i16 - rgb[2] as i16).abs()
+                > 12
+        }) {
+            out.push(rgb);
+        }
+    }
+    out
+}
+
 pub fn relative_luminance(rgb: [u8; 3]) -> f32 {
     let lin = |c: f32| {
         if c <= 0.04045 {
@@ -480,5 +661,39 @@ mod tests {
         let hits = nearest_in_system(&lib.ral, rgb_to_lab(rgb), 1);
         assert_eq!(hits[0].0.code, sample.code);
         assert!(hits[0].1 < 0.5);
+    }
+
+    #[test]
+    fn find_by_query_hits_official_code() {
+        let lib = Library::load();
+        let sample = &lib.ral[10];
+        let hits = find_by_query(&lib, &sample.code, 8);
+        assert!(hits.iter().any(|(sys, c)| *sys == ColorSystem::Ral && c.code == sample.code));
+    }
+
+    #[test]
+    fn nearest_cross_skips_source_system() {
+        let lib = Library::load();
+        let sample = &lib.ral[10];
+        let rgb = sample.rgb().unwrap();
+        let hits = nearest_cross(&lib, ColorSystem::Ral, rgb, 1);
+        assert!(hits.iter().all(|h| h.system != ColorSystem::Ral));
+        assert_eq!(hits.len(), 3);
+    }
+
+    #[test]
+    fn cvd_none_is_identity() {
+        let rgb = [59, 130, 246];
+        assert_eq!(simulate_cvd(rgb, CvdKind::None), rgb);
+        let pro = simulate_cvd([255, 0, 0], CvdKind::Protanopia);
+        assert!(pro[0] < 255 || pro[1] > 0);
+    }
+
+    #[test]
+    fn dominant_colors_uniform_image() {
+        let pixels = vec![[40, 80, 120]; 64];
+        let got = dominant_colors(&pixels, 3);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0], [40, 80, 120]);
     }
 }
